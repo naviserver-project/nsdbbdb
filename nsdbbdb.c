@@ -171,12 +171,17 @@ typedef struct _dbConn {
 #ifdef LMDB
     unsigned int key_flags;
     unsigned int data_flags;
+    NS_DB_TXN *rtxn;      /* idle (reset) read-only txn, renewed by the next read */
+    bool       txnRdonly; /* conn->txn is a read-only txn */
 #endif
     int count;
     bool explicitTxn;     /* txn was opened by BEGIN and survives until COMMIT/ABORT */
 } dbConn;
 
+#ifdef LMDB
 static int GetTempTxn(dbConn *conn, NS_DB_TXN **txnPtr);
+#endif
+static int GetReadTxn(dbConn *conn, NS_DB_TXN **txnPtr);
 static void CleanTempTxn(dbConn *conn, NS_DB_TXN *txn);
 
 static const char *dbHome = NULL;
@@ -185,7 +190,12 @@ static const char *dbDelimiter = "\n";
 static bool dbDebug = NS_FALSE;
 #ifdef LMDB
 static const char *dbName = "LMDB";
-static unsigned int dbEnvFlags = 0;
+/*
+ * MDB_NOTLS: a read transaction belongs to the handle, not to the thread.
+ * Pooled handles move between threads, and one thread may hold read
+ * transactions on several handles (pools) at the same time.
+ */
+static unsigned int dbEnvFlags = MDB_NOTLS;
 #else
 static const char *dbName = "BerkeleyDB";
 static unsigned int dbDbFlags = DB_READ_UNCOMMITTED;
@@ -487,6 +497,12 @@ static int DbCloseDb(Ns_DbHandle *handle)
     Tcl_HashEntry *hPtr;
 
     DbCancel(handle);
+#ifdef LMDB
+    if (conn->rtxn != NULL) {
+        mdb_txn_abort(conn->rtxn);
+        conn->rtxn = NULL;
+    }
+#endif
     NS_DB_DBI_CLOSE(dbEnv, conn->dbi);
     ns_free(conn);
     handle->connection = 0;
@@ -522,6 +538,41 @@ static int GetTempTxn(dbConn *conn, NS_DB_TXN **txnPtr)
     return rc;
 }
 
+/*
+ * Reads (GET, CHECK, CURSOR) use a read-only transaction kept in conn->txn
+ * until the statement is reset, because the returned key and data point
+ * into the map and must stay valid while the rows are fetched. Inside
+ * BEGIN ... COMMIT the write transaction is used instead.
+ */
+static int GetReadTxn(dbConn *conn, NS_DB_TXN **txnPtr)
+{
+    int rc = 0;
+    if (conn->txn == NULL) {
+        if (conn->rtxn != NULL) {
+            /* reuse the handle's reset read txn (and its reader slot) */
+            rc = mdb_txn_renew(conn->rtxn);
+            if (rc == 0) {
+                conn->txn = conn->rtxn;
+            } else {
+                mdb_txn_abort(conn->rtxn);
+            }
+            conn->rtxn = NULL;
+        }
+        if (conn->txn == NULL) {
+            rc = mdb_txn_begin(dbEnv, NULL, MDB_RDONLY, &conn->txn);
+            if (rc != 0) {
+                conn->txn = NULL;
+            }
+        }
+        if (conn->txn != NULL) {
+            rc = 0;
+            conn->txnRdonly = NS_TRUE;
+        }
+    }
+    *txnPtr = conn->txn;
+    return rc;
+}
+
 static void CleanTempTxn(dbConn *conn, NS_DB_TXN *txn)
 {
     if (likely(conn->txn == NULL)) {
@@ -535,7 +586,7 @@ static void CleanTempTxn(dbConn *conn, NS_DB_TXN *txn)
     }
 }
 #else
-static int GetTempTxn(dbConn *UNUSED(conn), NS_DB_TXN **UNUSED(txnPtr))
+static int GetReadTxn(dbConn *UNUSED(conn), NS_DB_TXN **UNUSED(txnPtr))
 {
     return 0;
 }
@@ -566,7 +617,11 @@ static int DbExec(Ns_DbHandle *handle, char *query)
          */
         NS_DB_VAL_FLAGS(conn->data) = NS_DB_DBT_MALLOC;
 #endif
-        conn->status = GetTempTxn(conn, &tempTxn);
+        conn->status = GetReadTxn(conn, &tempTxn);
+        if (conn->status != 0) {
+            Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
+            return NS_ERROR;
+        }
         conn->status = NS_DB_DBI_GET(tempTxn, conn->dbi, &conn->key, &conn->data);
         switch (conn->status) {
         case 0:
@@ -590,7 +645,11 @@ static int DbExec(Ns_DbHandle *handle, char *query)
         conn->cmd = DB_CHECK;
         NS_DB_VAL_DATA(conn->key) = query + 6;
         NS_DB_VAL_SIZE(conn->key) = ((NS_DB_SIZE_T)strlen(NS_DB_VAL_DATA(conn->key))) + 1;
-        conn->status = GetTempTxn(conn, &tempTxn);
+        conn->status = GetReadTxn(conn, &tempTxn);
+        if (conn->status != 0) {
+            Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
+            return NS_ERROR;
+        }
         conn->status = NS_DB_DBI_CURSOR_OPEN(tempTxn, conn->dbi, &conn->cursor);
 
         if (conn->status != 0) {
@@ -792,13 +851,17 @@ static int DbExec(Ns_DbHandle *handle, char *query)
         conn->count = 0;
 #ifdef LMDB
         /*
-         * Do not use the usual tmpTxn, but allocate a transaction for the
-         * cursor in the connection data. This txn is managed on the usual
-         * cleanup.
+         * The cursor's read-only transaction is kept in the connection data
+         * and ended on the usual cleanup.
          */
-        if (conn->txn == NULL) {
-            Ns_Log(BdbDebug, "... CURSOR allocating txn");
-            conn->status = mdb_txn_begin(dbEnv, NULL, 0, &conn->txn);
+        {
+            NS_DB_TXN *readTxn;
+
+            conn->status = GetReadTxn(conn, &readTxn);
+            if (conn->status != 0) {
+                Ns_DbSetException(handle, "ERROR", NS_DB_STRERR(conn->status));
+                return NS_ERROR;
+            }
         }
 #endif
         conn->status = NS_DB_DBI_CURSOR_OPEN(conn->txn, conn->dbi, &conn->cursor);
@@ -990,8 +1053,19 @@ static void ResetStatement(Ns_DbHandle *handle, bool all)
     if (conn->txn != NULL && conn->explicitTxn && !all) {
         /* keep the BEGIN transaction */
     } else if (conn->txn != NULL) {
+#ifdef LMDB
+        if (conn->txnRdonly && conn->rtxn == NULL) {
+            /* keep it for the next read: mdb_txn_renew is cheaper than begin */
+            mdb_txn_reset(conn->txn);
+            conn->rtxn = conn->txn;
+        } else {
+            NS_DB_ENV_TXN_ABORT(conn->txn);
+        }
+        conn->txnRdonly = NS_FALSE;
+#else
         Ns_Log(BdbDebug, "... DbCancel aborts transaction %p", (void*)conn->txn);
         NS_DB_ENV_TXN_ABORT(conn->txn);
+#endif
         conn->txn = NULL;
         conn->explicitTxn = NS_FALSE;
     }
