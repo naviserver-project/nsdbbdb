@@ -95,11 +95,15 @@ Sample Configuration for LMDB
 
     ns_section  ns/db/pool/bdb {
         ns_param driver      lmdb
+        ns_param datasource  btree:mytable
 
         ns_param home        /tmp
         ns_param delimiter   "\n"
         ns_param envflags    "nolock"
         ns_param debug        false
+        ns_param mapsize      1GB
+        ns_param maxreaders   126
+        ns_param maxdbs       4
     }
 
  where
@@ -109,6 +113,15 @@ Sample Configuration for LMDB
     envflags        - flags for global DB environment:
                             nolock       - do not do locking
     debug           - displays debugging message sin the log
+    mapsize         - maximum size of the environment (memory map), default
+                      1GB; LMDB's own default is 10MB. Raise it to fit the data
+    maxreaders      - maximum number of concurrent read transactions,
+                      default LMDB's (126)
+    maxdbs          - maximum number of named databases, default LMDB's (0).
+                      When set, each pool's datasource names its own database
+                      in the environment ("btree:" prefix optional), created on
+                      first open; when 0, all pools share the unnamed database
+                      and datasource is ignored
 
 
 Query Language

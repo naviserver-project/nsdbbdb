@@ -194,6 +194,11 @@ static unsigned int dbPageSize = 0;
 static unsigned int dbCacheSize = 0;
 static bool dbSync = NS_TRUE;
 #endif
+#ifdef LMDB
+static Tcl_WideInt dbMapSize = 0;   /* "mapsize", bytes */
+static int dbMaxReaders = 0;        /* "maxreaders", 0: LMDB default */
+static int dbMaxDbs = 0;            /* "maxdbs", 0: LMDB default */
+#endif
 static Tcl_HashTable dbTable;
 static Ns_Mutex dbLock = NULL;
 
@@ -248,6 +253,12 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
         Ns_DStringPrintf(&ds, "%s/db", Ns_InfoHomePath());
     }
     dbHome = ns_strdup(ds.string);
+#ifdef LMDB
+    dbMapSize = Ns_ConfigMemUnitRange(configPath, "mapsize", NULL, (Tcl_WideInt)1024*1024*1024,
+                                      (Tcl_WideInt)1024*1024, (Tcl_WideInt)1 << 40);
+    Ns_ConfigGetInt(configPath, "maxreaders", &dbMaxReaders);
+    Ns_ConfigGetInt(configPath, "maxdbs", &dbMaxDbs);
+#endif
 #ifndef LMDB
     Ns_ConfigGetInt(configPath, "pagesize", (int *)&dbPageSize);
     Ns_ConfigGetInt(configPath, "cachesize", (int *)&dbCacheSize);
@@ -338,6 +349,17 @@ NS_EXPORT int Ns_DbDriverInit(const char *hModule, const char *configPath)
 #endif
 
     mkdir(dbHome, 0777);
+#ifdef LMDB
+    if (dbMapSize > 0) {
+        mdb_env_set_mapsize(dbEnv, (size_t)dbMapSize);
+    }
+    if (dbMaxReaders > 0) {
+        mdb_env_set_maxreaders(dbEnv, (unsigned int)dbMaxReaders);
+    }
+    if (dbMaxDbs > 0) {
+        mdb_env_set_maxdbs(dbEnv, (MDB_dbi)dbMaxDbs);
+    }
+#endif
 
     if ((rc = NS_DB_ENV_OPEN(dbEnv, dbHome, dbEnvFlags)) != 0) {
         NS_DB_ENV_ERR(dbEnv, rc, "environment open");
@@ -398,7 +420,7 @@ static int DbOpenDb(Ns_DbHandle *handle)
     dbConn     *conn;
     const char *dbpath;
     int         rc;
-    NS_DBI      dbi;
+    NS_DBI      dbi = 0;
 #ifdef LMDB
     NS_DB_TXN  *txn;
 #else
@@ -414,7 +436,26 @@ static int DbOpenDb(Ns_DbHandle *handle)
      */
     rc = mdb_txn_begin(dbEnv, NULL, 0, &txn);
     if (rc == 0) {
-        rc = mdb_dbi_open(txn, NULL, 0, &dbi);
+        /*
+         * With maxdbs configured, the datasource names the pool's own
+         * database ("btree:" prefix optional); otherwise all pools share
+         * the unnamed database.
+         */
+        const char  *name = NULL;
+        unsigned int flags = 0;
+
+        if (dbMaxDbs > 0 && handle->datasource != NULL) {
+            name = handle->datasource;
+            if (strncmp(name, "btree:", 6) == 0) {
+                name += 6;
+            }
+            if (*name == '\0') {
+                name = NULL;
+            } else {
+                flags = MDB_CREATE;
+            }
+        }
+        rc = mdb_dbi_open(txn, name, flags, &dbi);
         if (rc != 0) {
             mdb_txn_abort(txn);
         } else {
@@ -431,7 +472,11 @@ static int DbOpenDb(Ns_DbHandle *handle)
 
     dbpath = handle->datasource;
 #ifdef LMDB
-    Ns_Log(Warning, "nsdbbdb: ignoring '%s'", dbpath);
+    if (dbMaxDbs > 0) {
+        Ns_Log(Notice, "nsdbbdb: LMDB named database '%s'", dbpath);
+    } else if (dbpath != NULL && *dbpath != '\0') {
+        Ns_Log(Warning, "nsdbbdb: ignoring '%s' (set maxdbs to use named databases)", dbpath);
+    }
 #else
     if (strncmp(dbpath, "btree:", 6) == 0) {
         dbpath += 6;
@@ -478,7 +523,13 @@ static int DbCloseDb(Ns_DbHandle *handle)
     Tcl_HashEntry *hPtr;
 
     DbCancel(handle);
+#ifndef LMDB
+    /*
+     * An LMDB dbi is shared by every handle of the environment that opened
+     * the same database; closing it here would break the other handles.
+     */
     NS_DB_DBI_CLOSE(dbEnv, conn->dbi);
+#endif
     ns_free(conn);
     handle->connection = 0;
     Ns_MutexLock(&dbLock);
