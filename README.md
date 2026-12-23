@@ -160,7 +160,7 @@ pool section supplies settings omitted from the driver section.
 | `datasource` | Path to the database file. Prefix with `btree:` or `hash:` to specify the database type, for example `hash:/tmp/db.db`. |
 | `home` | Home directory for the database environment. |
 | `delimiter` | Key/data delimiter in the `PUT` command; defaults to a newline (`\n`). |
-| `dbflags` | `dup` allows duplicates. By default, the driver requests uncommitted reads; `onlycommitted` uses Berkeley DB's normal read isolation instead. |
+| `dbflags` | `dup` allows duplicates. The driver uses Berkeley DB's normal read isolation by default. `onlycommitted` is accepted for compatibility and has no effect. |
 | `envflags` | Environment flags: `notxn` disables transactions; `nolog` disables logging/recovery; `nolock` disables locking; `noprivate` allows other processes to access the database. |
 | `pagesize` | Size of the database page. |
 | `cachesize` | Size of the memory cache. |
@@ -169,8 +169,8 @@ pool section supplies settings omitted from the driver section.
 | `dbsync` | If true, every flush calls `db->sync` to flush pages to disk. |
 | `debug` | Displays debugging messages in the log. |
 
-For Berkeley DB, `onlycommitted` is also recognized in `envflags` for
-compatibility. Use `dbflags` for new configurations.
+Existing Berkeley DB configurations may keep `onlycommitted` in
+`dbflags` or `envflags`. New configurations can omit it.
 
 ## Version information
 

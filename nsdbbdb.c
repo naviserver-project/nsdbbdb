@@ -18,6 +18,28 @@
 #include "ns.h"
 #include "nsdb.h"
 
+#ifndef LMDB
+/*
+ * Berkeley DB 5.3's header tests DB_DBM_HSEARCH even when it is undefined.
+ */
+# ifdef __GNUC__
+#  pragma GCC diagnostic push
+#  pragma GCC diagnostic ignored "-Wundef"
+# endif
+# include "db.h"
+# ifdef __GNUC__
+#  pragma GCC diagnostic pop
+# endif
+#endif
+
+/*
+ * The macOS SDK, for example, supplies a legacy db.h without the
+ * environment and transaction API required by this driver.
+ */
+#if !defined(LMDB) && (!defined(DB_VERSION_MAJOR) || !defined(DB_INIT_MPOOL))
+# error "nsdbbdb: incompatible db.h; set DBINCLUDE and DBLIB to a matching Berkeley DB installation"
+#else
+
 #define MODULE_VERSION "0.6"
 
 #ifdef LMDB
@@ -53,7 +75,6 @@
 # define NS_DB_VAL_SIZE(data)            (data).mv_size
 # define NS_DB_VAL_FLAGS(data)           data ## _flags
 #else
-# include "db.h"
 # define NS_DB_ENV    DB_ENV
 # define NS_DBI       DB*
 # define NS_DB_TXN    DB_TXN
@@ -77,9 +98,9 @@
 # define NS_DB_ENV_TXN_BEGIN(dbEnv,txn)   (dbEnv)->txn_begin((dbEnv), NULL, (txn), 0)
 # define NS_DB_ENV_TXN_COMMIT(txn)        (txn)->commit((txn), 0)
 # define NS_DB_ENV_TXN_ABORT(txn)         (txn)->abort((txn))
-# define NS_DB_DBI_CURSOR_OPEN(txn,dbi,c) (dbi)->cursor((dbi), NULL, (c), dbReadFlags)
+# define NS_DB_DBI_CURSOR_OPEN(txn,dbi,c) (dbi)->cursor((dbi), NULL, (c), 0u)
 # define NS_DB_DBI_CURSOR_CLOSE(c)        (c)->c_close((c))
-# define NS_DB_DBI_GET(txn,dbi,key,data)  (dbi)->get((dbi), NULL, (key), (data), dbReadFlags)
+# define NS_DB_DBI_GET(txn,dbi,key,data)  (dbi)->get((dbi), NULL, (key), (data), 0u)
 # define NS_DB_CURSOR_GET(c,k,d,flags)    (c)->c_get(c, (k), (d), (flags))
 # define NS_DB_ENV_ERR(dbEnv,rc,command)  (dbEnv)->err((dbEnv), (rc), (command))
 # define NS_DB_ERR0(db,rc,data)           (db)->err((db), (rc), "%s", (data))
@@ -202,8 +223,11 @@ static Tcl_HashTable lmdbEnvironments;
 static NS_DB_ENV *dbEnv = NULL;
 static const char *dbName = "BerkeleyDB";
 static unsigned int dbSetFlags = 0u;
-static unsigned int dbReadFlags = DB_READ_UNCOMMITTED;
-static unsigned int dbEnvFlags = DB_CREATE | DB_THREAD | DB_INIT_MPOOL | DB_READ_UNCOMMITTED;
+/*
+ * Leave uncommitted reads disabled. In that mode Berkeley DB can retain
+ * write locks across non-transactional operations on pooled handles.
+ */
+static unsigned int dbEnvFlags = DB_CREATE | DB_THREAD | DB_INIT_MPOOL;
 static unsigned int dbHFactor = 0;
 static unsigned int dbBtMinKey = 0;
 static unsigned int dbPageSize = 0;
@@ -347,13 +371,11 @@ Ns_DbDriverInit(const char *driverName, const char *configPath)
         dbSetFlags |= DB_DUP;
 #endif
     }
-    if (strstr(str, "onlycommitted") != NULL) {
 #ifdef LMDB
+    if (strstr(str, "onlycommitted") != NULL) {
         Ns_Log(Warning, "nsdbbdb: ignoring DB flag 'onlycommitted'");
-#else
-        dbReadFlags = 0u;
-#endif
     }
+#endif
 
     /*
      *  Environment flags
@@ -397,17 +419,11 @@ Ns_DbDriverInit(const char *driverName, const char *configPath)
         dbEnvFlags |= DB_PRIVATE;
 #endif
     }
-    if (strstr(str, "onlycommitted") != NULL) {
 #ifdef LMDB
+    if (strstr(str, "onlycommitted") != NULL) {
         Ns_Log(Warning, "nsdbbdb: ignoring environment flag 'onlycommitted'");
-#else
-        /* Honor the legacy spelling without changing its environment flags. */
-        dbReadFlags = 0u;
-        dbEnvFlags &= ~(unsigned int)DB_READ_UNCOMMITTED;
-#endif
     }
 
-#ifdef LMDB
     {
         Tcl_WideInt maxMapSize = sizeof(size_t) > 4u ? LLONG_MAX : (Tcl_WideInt)UINT32_MAX;
 
@@ -803,8 +819,7 @@ static int DbOpenDb(Ns_DbHandle *handle)
     if (dbPageSize) {
         dbi->set_pagesize(dbi, dbPageSize);
     }
-    /* DB_READ_UNCOMMITTED belongs to open and to the read operations. */
-    if ((rc = dbi->open(dbi, 0, dbpath, 0, dbtype, DB_CREATE | DB_THREAD | dbReadFlags, 0664)) != 0) {
+    if ((rc = dbi->open(dbi, 0, dbpath, 0, dbtype, DB_CREATE | DB_THREAD, 0664)) != 0) {
         NS_DB_ERR1(dbi, rc, "%s: open", handle->datasource);
         dbi->close(dbi, 0);
         return NS_ERROR;
@@ -1668,6 +1683,8 @@ static int DbServerInit(const char *hServer, char *UNUSED(hModule), char *UNUSED
     Ns_TclRegisterTrace(hServer, DbInterpInit, 0, NS_TCL_TRACE_CREATE);
     return NS_OK;
 }
+
+#endif /* Supported database headers */
 
 /*
  * Local Variables:
