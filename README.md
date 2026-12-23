@@ -36,13 +36,16 @@ make LMDB=1 DBINCLUDE=/opt/local/include DBLIB=/opt/local/lib/ install
 
 ### Berkeley DB
 
-The following is a **historical MacPorts build example** for Berkeley DB
-6.2.32 (`db62`), producing `nsdbbdb.so`. It is not a version recommendation
-for new installations:
+The Berkeley DB regression suite has passed on macOS with the MacPorts
+`db48` (4.8), `db53` (5.3), and `db62` (6.2) ports. Set `DBINCLUDE` and
+`DBLIB` to the directories for the same port. The legacy `db.h` from the
+macOS SDK does not provide the API this driver requires.
+
+For example, to build, test, and install `nsdbbdb.so` with `db62`:
 
 ```sh
-make DBINCLUDE=/opt/local/include/db62  DBLIB=/opt/local/lib/db62/
-make DBINCLUDE=/opt/local/include/db62  DBLIB=/opt/local/lib/db62/ install
+make DBINCLUDE=/opt/local/include/db62 DBLIB=/opt/local/lib/db62 test
+make DBINCLUDE=/opt/local/include/db62 DBLIB=/opt/local/lib/db62 install
 ```
 
 Oracle lists Berkeley DB 18.1 on its
