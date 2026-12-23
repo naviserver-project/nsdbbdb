@@ -233,22 +233,24 @@ check "two handles in one thread read at the same time" \
     }] "aa,bb"
 
 #
-# 5. Reads inside BEGIN use the write transaction and see its changes; EOF
-#    does not end it, ABORT does.
+# 5. Reads inside BEGIN see pending writes and EOF leaves the transaction
+#    open. ABORT undoes a PUT insert, a PUT update, and a DEL.
 #
 set dir $root/begin; file mkdir $dir
-check "reads inside BEGIN use and keep the write transaction" \
+check "reads keep BEGIN open and ABORT rolls back PUT and DEL" \
     [run $dir {
-        set db [ns_db gethandle p]
-        put $db a 1
-        ns_db dml $db BEGIN
-        put $db b 2
-        out [scan $db]/[get $db b]/[check $db b]
-        put $db c 3
-        out [scan $db]
-        ns_db dml $db ABORT
-        out [scan $db]
-    }] "a,b/2/1\na,b,c\na"
+        lassign [ns_db gethandle p 2] w r
+        put $w a 1
+        put $w c 3
+        ns_db dml $w BEGIN
+        put $w b 2
+        out [scan $w]/[get $w b]/[check $w b]
+        put $w a changed
+        ns_db dml $w "DEL c"
+        out [get $w a]/[get $w b]/[get $w c]/[scan $w]
+        ns_db dml $w ABORT
+        out [get $r a]/[get $r b]/[get $r c]/[scan $r]
+    }] "a,b,c/2/1\nchanged/2/-/a,b\n1/-/3/a,c"
 
 if {$failures == 0} {
     file delete -force $root
