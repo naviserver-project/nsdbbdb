@@ -104,6 +104,15 @@ set script {
             expect [keys $writer] {}
         }
 
+        if {$envmode ne "default"} {
+            # Check that the environment has transaction support. The
+            # test does not rely on writes joining this transaction.
+            ns_db dml $writer BEGIN
+            ns_db dml $writer ABORT
+        }
+        if {$envmode in {legacy-private named}} {
+            expect [glob -nocomplain -directory $dbdir __db.*] {}
+        }
         ns_db releasehandle $reader
         ns_db releasehandle $writer
     } message options]} {
@@ -116,15 +125,28 @@ set script {
 
 set failures 0
 foreach {dbmode dbflags} {default "" onlycommitted onlycommitted} {
-    foreach {envmode envflags} {default "" legacy nolog,notxn} {
+    foreach {envmode envflags legacyNames} {
+        default        ""                       {}
+        legacy         nolog,notxn              {nolog notxn}
+        legacy-private nolog,notxn,noprivate    {nolog notxn noprivate}
+        named          {log, txn private}       {}
+    } {
         foreach scenario {write cursor} {
             set label "$dbmode-$envmode-$scenario"
             set dir [file join $root $label]
             set cfg [config $dir $nsd $module $dbflags $envflags]
-            set input "[list set scenario $scenario]\n$script"
-            if {[catch {exec $timeoutprog -k 2 10 $nsd -c -d -t $cfg << $input 2>@1} output]
+            set input [join [list [list set scenario $scenario] [list set envmode $envmode] \
+                                  [list set dbdir [file join $dir db]] $script] \n]
+            set status [catch {exec $timeoutprog -k 2 10 $nsd -c -d -t $cfg << $input 2>@1} output]
+            set seen {}
+            foreach {old new} {nolog log notxn txn noprivate private} {
+                if {[string first "'$old' is deprecated; use '$new'" $output] >= 0} {
+                    lappend seen $old
+                }
+            }
+            if {$status || $seen ne $legacyNames
                 || [lsearch -exact [split $output \n] "RESULT OK"] < 0} {
-                puts stderr "FAIL $label (logs in $dir)\n$output"
+                puts stderr "FAIL $label (logs in $dir); expected legacy warnings <$legacyNames>, got <$seen>\n$output"
                 incr failures
             } else {
                 puts "PASS $label"

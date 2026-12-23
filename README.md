@@ -139,7 +139,7 @@ ns_section  ns/db/driver/bdb {
     ns_param home        /tmp
     ns_param delimiter   "\n"
     ns_param dbflags     "dup"
-    ns_param envflags    "nolog,notxn"
+    ns_param envflags    "log,txn"
     ns_param pagesize     0
     ns_param cachesize    0
     ns_param hfactor      0
@@ -164,13 +164,19 @@ pool section supplies settings omitted from the driver section.
 | `home` | Home directory for the database environment. |
 | `delimiter` | Key/data delimiter in the `PUT` command; defaults to a newline (`\n`). |
 | `dbflags` | `dup` allows duplicates. The driver uses Berkeley DB's normal read isolation by default. `onlycommitted` is accepted for compatibility and has no effect. |
-| `envflags` | Environment flags: `notxn` disables transactions; `nolog` disables logging/recovery; `nolock` disables locking; `noprivate` allows other processes to access the database. |
+| `envflags` | Comma- or whitespace-delimited environment options. `log` enables logging, `txn` enables transactions and recovery, `private` restricts the environment to one process, and `nolock` disables locking. |
 | `pagesize` | Size of the database page. |
 | `cachesize` | Size of the memory cache. |
 | `hfactor` | Approximate number of keys allowed in a bucket, determining when the hash table grows or shrinks. |
 | `btminkey` | Minimum number of keys in a B-tree page. |
 | `dbsync` | If true, every flush calls `db->sync` to flush pages to disk. |
 | `debug` | Displays debugging messages in the log. |
+
+Existing Berkeley DB configurations using `nolog`, `notxn`, or
+`noprivate` keep their historical behavior. These names actually enable
+the corresponding options. The driver logs a startup warning for each
+legacy name used. Replace them with `log`, `txn`, and `private`,
+respectively, to keep the same behavior without the warnings.
 
 Existing Berkeley DB configurations may keep `onlycommitted` in
 `dbflags` or `envflags`. New configurations can omit it.

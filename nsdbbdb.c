@@ -283,6 +283,52 @@ DriverConfigSection(const char *driverPath, const char *legacyPath, const char *
         && Ns_ConfigGetValue(legacyPath, key) != NULL ? legacyPath : driverPath;
 }
 
+#ifndef LMDB
+/*
+ *----------------------------------------------------------------------
+ *
+ * BdbEnvFlagEnabled --
+ *
+ *      Match the new envflags name as a comma- or whitespace-delimited
+ *      token. Keep the historical substring match for the legacy name
+ *      so an existing configuration still opens the same environment.
+ *
+ * Results:
+ *      Whether to enable the option.
+ *
+ * Side effects:
+ *      Logs a migration warning when the legacy name is used.
+ *
+ *----------------------------------------------------------------------
+ */
+static bool
+BdbEnvFlagEnabled(const char *flags, const char *section,
+                  const char *name, const char *legacyName)
+{
+    static const char delimiters[] = ", \t\n\v\f\r";
+    const size_t nameLength = strlen(name);
+    const char  *p = flags;
+
+    if (strstr(flags, legacyName) != NULL) {
+        Ns_Log(Warning, "nsdbbdb: envflags in '%s': '%s' is deprecated; use '%s' for the same behavior",
+               section, legacyName, name);
+        return NS_TRUE;
+    }
+
+    while (*p != '\0') {
+        size_t length;
+
+        p += strspn(p, delimiters);
+        length = strcspn(p, delimiters);
+        if (length == nameLength && strncmp(p, name, length) == 0) {
+            return NS_TRUE;
+        }
+        p += length;
+    }
+    return NS_FALSE;
+}
+#endif
+
 NS_EXPORT Ns_ReturnCode
 Ns_DbDriverInit(const char *driverName, const char *configPath)
 {
@@ -393,33 +439,15 @@ Ns_DbDriverInit(const char *driverName, const char *configPath)
                    "remove 'nolock' to keep locking enabled as in older versions", legacyPath);
         }
     }
-#else
-    if (strstr(str, "nolock") == NULL) {
-        dbEnvFlags |= DB_INIT_LOCK;
-    }
-#endif
     if (strstr(str, "nolog") != NULL) {
-#ifdef LMDB
         Ns_Log(Warning, "nsdbbdb: ignoring environment flag 'nolog'");
-#else
-        dbEnvFlags |= DB_INIT_LOG;
-#endif
     }
     if (strstr(str, "notxn") != NULL) {
-#ifdef LMDB
         Ns_Log(Warning, "nsdbbdb: ignoring environment flag 'notxn'");
-#else
-        dbEnvFlags |= DB_INIT_TXN | DB_RECOVER;
-#endif
     }
     if (strstr(str, "noprivate") != NULL) {
-#ifdef LMDB
         Ns_Log(Warning, "nsdbbdb: ignoring environment flag 'noprivate'");
-#else
-        dbEnvFlags |= DB_PRIVATE;
-#endif
     }
-#ifdef LMDB
     if (strstr(str, "onlycommitted") != NULL) {
         Ns_Log(Warning, "nsdbbdb: ignoring environment flag 'onlycommitted'");
     }
@@ -436,6 +464,19 @@ Ns_DbDriverInit(const char *driverName, const char *configPath)
     }
     Tcl_InitHashTable(&lmdbEnvironments, TCL_STRING_KEYS);
 #else
+    if (strstr(str, "nolock") == NULL) {
+        dbEnvFlags |= DB_INIT_LOCK;
+    }
+    if (BdbEnvFlagEnabled(str, envFlagsPath, "log", "nolog")) {
+        dbEnvFlags |= DB_INIT_LOG;
+    }
+    if (BdbEnvFlagEnabled(str, envFlagsPath, "txn", "notxn")) {
+        dbEnvFlags |= DB_INIT_TXN | DB_RECOVER;
+    }
+    if (BdbEnvFlagEnabled(str, envFlagsPath, "private", "noprivate")) {
+        dbEnvFlags |= DB_PRIVATE;
+    }
+
     if (dbCacheSize) {
         dbEnv->set_cachesize(dbEnv, 0, dbCacheSize, 0);
     }
