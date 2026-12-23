@@ -1,6 +1,6 @@
 #
-# Regression tests for issue #10: writes on two checked-out handles must
-# complete both with and without a CURSOR or CHECK on the other handle.
+# Berkeley DB regression tests: cursor lifetime, environment flags, and
+# transactional writes on checked-out handles.
 #
 if {[llength $argv] != 2} {
     puts stderr "usage: tclsh [info script] /path/to/nsd /path/to/nsdbbdb.so"
@@ -69,6 +69,15 @@ set script {
         }
         return $keys
     }
+    proc value {db key} {
+        set row [ns_db 0or1row $db "GET $key"]
+        if {$row eq ""} {
+            return missing
+        }
+        set value [string trimright [ns_set value $row 0] \u0000]
+        ns_set free $row
+        return $value
+    }
     proc expect {actual expected} {
         if {$actual ne $expected} {error "expected <$expected>, got <$actual>"}
     }
@@ -81,9 +90,44 @@ set script {
             # No cursor or read has run: a write through the second handle
             # used to wait on locks left by the first handle's completed PUTs.
             ns_db dml $reader "PUT x\nsecond"
-            set row [ns_db 1row $writer {GET x}]
-            expect [string trimright [ns_set value $row 0] \u0000] second
+            expect [value $writer x] second
+        } elseif {$scenario eq "transaction"} {
+            ns_db dml $writer BEGIN
+            ns_db dml $writer "PUT a\nchanged"
+            ns_db dml $writer "PUT d\nnew"
+            ns_db dml $writer {DEL b}
+            expect [value $writer a] changed
+            expect [value $writer d] new
+            expect [value $writer b] missing
+            set row [ns_db 1row $writer {CHECK d}]
             ns_set free $row
+            expect [keys $writer] {a c d}
+            ns_db flush $writer
+            ns_db dml $writer ABORT
+            expect [value $reader a] a
+            expect [value $reader d] missing
+            expect [value $reader b] b
+
+            ns_db dml $writer BEGIN
+            ns_db dml $writer "PUT d\ncommitted"
+            ns_db dml $writer {DEL b}
+            ns_db dml $writer COMMIT
+            expect [value $reader d] committed
+            expect [value $reader b] missing
+
+            ns_db dml $writer BEGIN
+            ns_db dml $writer TRUNCATE
+            expect [keys $writer] {}
+            ns_db dml $writer ABORT
+            expect [keys $reader] {a c d}
+
+            ns_db dml $writer BEGIN
+            ns_db dml $writer "PUT a\nabandoned"
+            ns_db dml $writer {DEL c}
+            ns_db releasehandle $writer
+            set writer ""
+            expect [value $reader a] a
+            expect [value $reader c] c
         } else {
             # Both handles stay checked out. No intervening flush or new
             # statement on the reader is allowed to hide a stale cursor.
@@ -104,7 +148,7 @@ set script {
             expect [keys $writer] {}
         }
 
-        if {$envmode ne "default"} {
+        if {$envmode ne "default" && $scenario ne "transaction"} {
             # Check that the environment has transaction support. The
             # test does not rely on writes joining this transaction.
             ns_db dml $writer BEGIN
@@ -114,7 +158,9 @@ set script {
             expect [glob -nocomplain -directory $dbdir __db.*] {}
         }
         ns_db releasehandle $reader
-        ns_db releasehandle $writer
+        if {$writer ne ""} {
+            ns_db releasehandle $writer
+        }
     } message options]} {
         puts stderr [dict get $options -errorinfo]
         exit 1
@@ -131,7 +177,11 @@ foreach {dbmode dbflags} {default "" onlycommitted onlycommitted} {
         legacy-private nolog,notxn,noprivate    {nolog notxn noprivate}
         named          {log, txn private}       {}
     } {
-        foreach scenario {write cursor} {
+        set scenarios {write cursor}
+        if {$envmode ne "default"} {
+            lappend scenarios transaction
+        }
+        foreach scenario $scenarios {
             set label "$dbmode-$envmode-$scenario"
             set dir [file join $root $label]
             set cfg [config $dir $nsd $module $dbflags $envflags]

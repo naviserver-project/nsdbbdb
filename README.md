@@ -381,11 +381,17 @@ while { [ns_db getrow $db $query] } {
 BEGIN
 ```
 
-Starts a transaction.
+Starts a transaction. Subsequent reads and writes on that handle use it
+until `COMMIT` or `ABORT`.
 
-With LMDB, `ns_db flush` discards the current result while leaving an
-explicit transaction open. Use `ABORT` to roll it back explicitly.
-Returning the handle to the pool still rolls back uncommitted changes.
+For Berkeley DB, enable `txn` in `envflags` (for example, `log,txn`).
+When `txn` is enabled, writes outside an explicit transaction commit
+automatically. Environments without `txn` continue to use non-transactional
+operations.
+
+With either backend, `ns_db flush` discards the current result and leaves
+the transaction open. Use `ABORT` to roll it back explicitly. Returning
+the handle to the pool also rolls back uncommitted changes.
 
 Example:
 

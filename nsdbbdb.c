@@ -98,14 +98,13 @@
 # define NS_DB_ENV_TXN_BEGIN(dbEnv,txn)   (dbEnv)->txn_begin((dbEnv), NULL, (txn), 0)
 # define NS_DB_ENV_TXN_COMMIT(txn)        (txn)->commit((txn), 0)
 # define NS_DB_ENV_TXN_ABORT(txn)         (txn)->abort((txn))
-# define NS_DB_DBI_CURSOR_OPEN(txn,dbi,c) (dbi)->cursor((dbi), NULL, (c), 0u)
+# define NS_DB_DBI_CURSOR_OPEN(txn,dbi,c) (dbi)->cursor((dbi), (txn), (c), 0u)
 # define NS_DB_DBI_CURSOR_CLOSE(c)        (c)->c_close((c))
-# define NS_DB_DBI_GET(txn,dbi,key,data)  (dbi)->get((dbi), NULL, (key), (data), 0u)
+# define NS_DB_DBI_GET(txn,dbi,key,data)  (dbi)->get((dbi), (txn), (key), (data), 0u)
 # define NS_DB_CURSOR_GET(c,k,d,flags)    (c)->c_get(c, (k), (d), (flags))
 # define NS_DB_ENV_ERR(dbEnv,rc,command)  (dbEnv)->err((dbEnv), (rc), (command))
 # define NS_DB_ERR0(db,rc,data)           (db)->err((db), (rc), "%s", (data))
 # define NS_DB_ERR1(db,rc,fmt,data)       (db)->err((db), (rc), (fmt), (data))
-# define NS_DB_DBI_TRUNCATE(db,countPtr)  (db)->truncate((db), NULL, (countPtr), 0)
 # define NS_DB_VAL_DATA(d)                (d).data
 # define NS_DB_VAL_SIZE(d)                (d).size
 # define NS_DB_VAL_FLAGS(d)               (d).flags
@@ -810,6 +809,7 @@ static int DbOpenDb(Ns_DbHandle *handle)
 #else
     int         rc;
     DBTYPE      dbtype = DB_BTREE;
+    u_int32_t   openFlags = DB_CREATE | DB_THREAD;
 #endif
 
     Ns_Log(BdbDebug, "DbOpenDb '%s'", dbName);
@@ -860,7 +860,15 @@ static int DbOpenDb(Ns_DbHandle *handle)
     if (dbPageSize) {
         dbi->set_pagesize(dbi, dbPageSize);
     }
-    if ((rc = dbi->open(dbi, 0, dbpath, 0, dbtype, DB_CREATE | DB_THREAD, 0664)) != 0) {
+    /*
+     * A transactional environment also needs a transactional database
+     * open. Operations without an explicit transaction then autocommit.
+     */
+    if ((dbEnvFlags & DB_INIT_TXN) != 0u) {
+        openFlags |= DB_AUTO_COMMIT;
+    }
+    rc = dbi->open(dbi, NULL, dbpath, NULL, dbtype, openFlags, 0664);
+    if (rc != 0) {
         NS_DB_ERR1(dbi, rc, "%s: open", handle->datasource);
         dbi->close(dbi, 0);
         return NS_ERROR;
@@ -977,9 +985,9 @@ static void EndRead(dbConn *conn)
     }
 }
 #else
-static int BeginRead(dbConn *UNUSED(conn), NS_DB_TXN **txnPtr)
+static int BeginRead(dbConn *conn, NS_DB_TXN **txnPtr)
 {
-    *txnPtr = NULL;
+    *txnPtr = conn->txn;
     return 0;
 }
 static void EndRead(dbConn *conn)
@@ -1072,8 +1080,8 @@ DbWrite(Ns_DbHandle *handle, char *key, char *data, unsigned int flags)
     }
 #else
     conn->status = data != NULL
-        ? conn->dbi->put(conn->dbi, NULL, &dbKey, &dbData, flags)
-        : conn->dbi->del(conn->dbi, NULL, &dbKey, 0u);
+        ? conn->dbi->put(conn->dbi, conn->txn, &dbKey, &dbData, flags)
+        : conn->dbi->del(conn->dbi, conn->txn, &dbKey, 0u);
 #endif
     if (conn->status == 0) {
         return NS_DML;
@@ -1302,7 +1310,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
         }
 #else
         u_int32_t count;
-        conn->status = conn->dbi->truncate(conn->dbi, NULL, &count, 0);
+        conn->status = conn->dbi->truncate(conn->dbi, conn->txn, &count, 0u);
 #endif
         if (conn->status == 0) {
             return NS_DML;
@@ -1319,9 +1327,7 @@ static int DbExec(Ns_DbHandle *handle, char *query)
                "Future versions might support 'mdb_env_copy2' with the COMPACT option");
         return NS_DML;
 #else
-        DB_COMPACT c_data;
-        memset(&c_data, 0, sizeof(c_data));
-        conn->status = conn->dbi->compact(conn->dbi, NULL, NULL, NULL, NULL, 0, NULL);
+        conn->status = conn->dbi->compact(conn->dbi, conn->txn, NULL, NULL, NULL, 0u, NULL);
         if (conn->status == 0) {
             return NS_DML;
         }
