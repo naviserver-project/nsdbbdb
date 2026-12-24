@@ -69,6 +69,7 @@ ns_section  ns/db/driver/lmdb {
     ns_param mapsize     1GB
     ns_param maxreaders  126
     ns_param maxdbs      0
+    ns_param reusereadtransactions false
     ns_param debug       false
 }
 
@@ -119,7 +120,8 @@ the setting from the legacy pool section.
 | `home` | Fallback environment directory for pools with an empty `datasource`. |
 | `delimiter` | Key/data delimiter in the `PUT` command; defaults to a newline (`\n`). |
 | `mapsize` | Maximum size of the environment's memory map. Defaults to `1GB` of virtual address space. The file grows as data is added. Use `0` for the LMDB library default. |
-| `maxreaders` | Maximum concurrent readers. An omitted or zero value uses the LMDB default. |
+| `maxreaders` | Maximum reader slots of the environment. An omitted or zero value uses the LMDB default (126). A reader slot is held while a read is running; with `reusereadtransactions`, also while a handle that has read is idle (see below). |
+| `reusereadtransactions` | Keep each handle's read-only transaction between reads and renew it for the next read, instead of beginning a new one. Defaults to `false`. See below. |
 | `maxdbs` | Maximum named databases. An omitted or zero value uses the LMDB default. |
 | `envflags` | Locking is enabled by default. `nolock` disables it and requires the application to provide its own concurrency control. |
 | `debug` | Displays debugging messages in the log. |
@@ -225,6 +227,18 @@ is held, LMDB cannot reuse pages freed by later writes, so read results
 to the end or flush them, especially on handles kept for a long time.
 Inside `BEGIN` ... `COMMIT`, reads use that transaction and see its
 uncommitted changes.
+
+By default each read begins a read-only transaction and aborts it when
+the read ends, which releases its reader slot. With
+`reusereadtransactions true`, a handle instead keeps its transaction
+between reads in LMDB's reset state and renews it for the next read.
+This avoids taking the reader-table lock on every read, which helps most
+where that lock is slow, for example on macOS. A reset transaction holds
+no snapshot, but it keeps the handle's reader slot until the handle is
+closed, also while the handle is idle in its pool. Each handle that has
+performed a read therefore occupies one slot, however few queries are
+running: `maxreaders` must cover the `connections` of all pools sharing
+the environment, plus other processes reading it.
 
 ### Scoped handle example
 

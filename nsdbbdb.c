@@ -181,7 +181,8 @@ typedef struct _dbConn {
     NS_DB_VAL key;
     NS_DB_VAL data;
 #ifdef LMDB
-    NS_DB_TXN *readTxn;   /* read-only transaction of the current statement */
+    NS_DB_TXN *readTxn;   /* the handle's read-only transaction; with reuse, reset between reads */
+    bool readActive;      /* readTxn holds a snapshot for the current statement */
     void *getResult;      /* owned copy when a temporary GET transaction ends */
     unsigned int key_flags;
     unsigned int data_flags;
@@ -196,6 +197,7 @@ static void CleanTempTxn(dbConn *conn, NS_DB_TXN *txn);
 #endif
 static int BeginRead(dbConn *conn, NS_DB_TXN **txnPtr);
 static void EndRead(dbConn *conn);
+static void CloseRead(dbConn *conn);
 
 static const char *dbHome = NULL;
 static const char *dbDelimiter = "\n";
@@ -215,6 +217,7 @@ static const char *dbName = "LMDB";
 static unsigned int dbEnvFlags = 0;
 static size_t lmdbMapSize;
 static unsigned int lmdbMaxReaders;
+static bool lmdbReuseReadTxns;
 static MDB_dbi lmdbMaxDbs;
 static bool lmdbHomeConfigured;
 static Tcl_HashTable lmdbEnvironments;
@@ -460,6 +463,8 @@ Ns_DbDriverInit(const char *driverName, const char *configPath)
                                                        "maxreaders", 0, 0, INT_MAX);
         lmdbMaxDbs = (MDB_dbi)Ns_ConfigIntRange(DriverConfigSection(configPath, legacyPath, "maxdbs"),
                                               "maxdbs", 0, 0, INT_MAX);
+        lmdbReuseReadTxns = Ns_ConfigBool(DriverConfigSection(configPath, legacyPath, "reusereadtransactions"),
+                                          "reusereadtransactions", NS_FALSE);
     }
     Tcl_InitHashTable(&lmdbEnvironments, TCL_STRING_KEYS);
 #else
@@ -895,6 +900,7 @@ static int DbCloseDb(Ns_DbHandle *handle)
     Tcl_HashEntry *hPtr;
 
     DbCancel(handle);
+    CloseRead(conn);
 #ifndef LMDB
     conn->dbi->close(conn->dbi, 0);
 #endif
@@ -950,6 +956,11 @@ static void CleanTempTxn(dbConn *conn, NS_DB_TXN *txn)
  * Reads (GET, CHECK, CURSOR) use a read-only transaction, so they neither
  * wait for the writer lock nor make writers wait. Inside BEGIN ... COMMIT
  * they use the write transaction instead and see its changes.
+ *
+ * With reusereadtransactions, each handle keeps its read-only transaction
+ * between reads in the reset state, and the next read renews it.
+ * mdb_txn_renew avoids allocating a transaction and taking the reader
+ * table lock, which mdb_txn_begin needs for every read otherwise.
  */
 static int BeginRead(dbConn *conn, NS_DB_TXN **txnPtr)
 {
@@ -957,29 +968,58 @@ static int BeginRead(dbConn *conn, NS_DB_TXN **txnPtr)
 
     if (conn->txn != NULL) {
         *txnPtr = conn->txn;
-    } else {
+        return 0;
+    }
+    if (conn->readTxn != NULL && !conn->readActive) {
+        rc = mdb_txn_renew(conn->readTxn);
+        if (rc != 0) {
+            mdb_txn_abort(conn->readTxn);
+            conn->readTxn = NULL;
+        }
+    }
+    if (conn->readTxn == NULL) {
         rc = mdb_txn_begin(conn->env, NULL, MDB_RDONLY, &conn->readTxn);
         if (rc != 0) {
             conn->readTxn = NULL;
         }
-        *txnPtr = conn->readTxn;
     }
+    conn->readActive = (conn->readTxn != NULL);
+    *txnPtr = conn->readTxn;
     return rc;
 }
 
 /*
- * End the statement's read-only transaction, so that the handle holds no
- * snapshot while the caller keeps it. A read snapshot prevents LMDB from
- * reusing pages freed by later writes. A transaction opened by BEGIN is
- * not affected.
+ * End the statement's read snapshot, so that the handle holds no snapshot
+ * while the caller keeps it. A read snapshot prevents LMDB from reusing
+ * pages freed by later writes. By default the transaction is aborted,
+ * which also releases the handle's reader slot. With reusereadtransactions
+ * it is reset instead, and keeps the reader slot until the handle is
+ * closed. A transaction opened by BEGIN is not affected.
  */
 static void EndRead(dbConn *conn)
 {
-    if (conn->readTxn != NULL) {
+    if (conn->readActive) {
         if (conn->cursor != NULL) {
             mdb_cursor_close(conn->cursor);
             conn->cursor = NULL;
         }
+        conn->readActive = NS_FALSE;
+        if (lmdbReuseReadTxns) {
+            mdb_txn_reset(conn->readTxn);
+        } else {
+            mdb_txn_abort(conn->readTxn);
+            conn->readTxn = NULL;
+        }
+    }
+}
+
+/*
+ * Release the handle's read-only transaction and its reader slot.
+ */
+static void CloseRead(dbConn *conn)
+{
+    EndRead(conn);
+    if (conn->readTxn != NULL) {
         mdb_txn_abort(conn->readTxn);
         conn->readTxn = NULL;
     }
@@ -1001,6 +1041,9 @@ static void EndRead(dbConn *conn)
         NS_DB_DBI_CURSOR_CLOSE(conn->cursor);
         conn->cursor = NULL;
     }
+}
+static void CloseRead(dbConn *UNUSED(conn))
+{
 }
 #endif
 

@@ -57,9 +57,10 @@ set timeout 20
 
 #
 # Write a configuration file for nsd with one pool "p" of 3 handles on the
-# LMDB environment in $dir/db.
+# LMDB environment in $dir/db. Extra driver parameters can be given as a
+# list of name value pairs.
 #
-proc config {dir} {
+proc config {dir {driverparams {}}} {
     global module nsd
     set f [open $dir/nsd.cfg w]
     puts $f [join [list \
@@ -74,7 +75,7 @@ proc config {dir} {
         "ns_section ns/server/test/modules { ns_param nsdb nsdb.so }" \
         "ns_section ns/server/test/db { ns_param pools p }" \
         "ns_section ns/db/drivers { ns_param lmdb $module }" \
-        "ns_section ns/db/driver/lmdb { ns_param mapsize 16MB }" \
+        "ns_section ns/db/driver/lmdb { ns_param mapsize 16MB[join [lmap {k v} $driverparams {string cat "; " [list ns_param $k $v]}] {}] }" \
         "ns_section ns/db/pools { ns_param p p }" \
         "ns_section ns/db/pool/p {" \
         "    ns_param driver lmdb" \
@@ -89,9 +90,9 @@ proc config {dir} {
 # Run a Tcl script inside nsd and return the lines it printed with "out"
 # (nsd's own log lines go to the same stream and are dropped).
 #
-proc run {dir script} {
+proc run {dir script {driverparams {}}} {
     global nsd timeout timeoutprog helpers
-    set cfg [config $dir]
+    set cfg [config $dir $driverparams]
     set in "proc out {s} {puts R:\$s}\n$helpers\n$script\nns_shutdown\n"
     set rc [catch {exec $timeoutprog $timeout $nsd -c -d -t $cfg << $in 2>@1} output options]
     if {$rc && [lindex [dict get $options -errorcode] 0] eq "CHILDSTATUS"
@@ -251,6 +252,56 @@ check "reads keep BEGIN open and ABORT rolls back PUT and DEL" \
         ns_db dml $w ABORT
         out [get $r a]/[get $r b]/[get $r c]/[scan $r]
     }] "a,b,c/2/1\nchanged/2/-/a,b\n1/-/3/a,c"
+
+#
+# 6. Reader slots. By default a read releases its slot when it ends, so
+#    idle handles hold none. With reusereadtransactions, each handle keeps
+#    one slot: between reads its transaction is reset, holding the slot but
+#    no snapshot, and the slot stays while the pool keeps the handle open.
+#
+set slots {
+    lassign [ns_db gethandle p 2] r1 r2
+    put $r2 a 1
+    out [readers @DIR@]
+    scan $r1; get $r1 a; check $r1 a; scan $r1
+    out [readers @DIR@]
+    scan $r2
+    out [readers @DIR@]
+    ns_db releasehandle $r1; ns_db releasehandle $r2
+    out [readers @DIR@]
+}
+set dir $root/slots-default; file mkdir $dir
+check "by default reads release their reader slot" \
+    [run $dir [string map [list @DIR@ $dir/db] $slots]] \
+    "active=0 reset=0\nactive=0 reset=0\nactive=0 reset=0\nactive=0 reset=0"
+
+set dir $root/slots-reuse; file mkdir $dir
+check "with reusereadtransactions each handle keeps one reset reader slot" \
+    [run $dir [string map [list @DIR@ $dir/db] $slots] {reusereadtransactions true}] \
+    "active=0 reset=0\nactive=0 reset=1\nactive=0 reset=2\nactive=0 reset=2"
+
+#
+# 7. With reusereadtransactions, a renewed transaction sees later writes,
+#    and a partly read CURSOR still keeps its snapshot until the next
+#    statement.
+#
+set dir $root/reuse-reads; file mkdir $dir
+check "renewed read transactions see later writes" \
+    [run $dir [string map [list @DIR@ $dir/db] {
+        lassign [ns_db gethandle p 2] r w
+        put $w a 1
+        out [get $r a]
+        put $w a 2; put $w b 3
+        out [get $r a]/[check $r b]/[scan $r]
+        set row [ns_db select $r CURSOR]
+        ns_db getrow $r $row
+        put $w b 4
+        out [lindex [readers @DIR@] 0]
+        ns_db getrow $r $row
+        out [ns_set value $row 1]
+        out [get $r b]
+        out [lindex [readers @DIR@] 0]
+    }] {reusereadtransactions true}] "1\n2/1/a,b\nactive=1\n3\n4\nactive=0"
 
 if {$failures == 0} {
     file delete -force $root
